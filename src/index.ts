@@ -124,7 +124,9 @@ export function apply(ctx: Context, config: Config): void {
     if (dir === '') return { ok: false, error: '未启用：dshHome 为空' }
     try {
       const nowMs = Date.now()
-      const line = makeLine(nowMs, process.uptime(), process.memoryUsage(), state.last, surgeBytes)
+      // pid 是「这一行属于哪个进程」的唯一真源：采样文件跨进程共享，缺了它
+      // 「窗口净增」会把重启前后的两段接成一根假曲线（2026-11-03 首跑就踩）。
+      const line = makeLine(nowMs, process.uptime(), process.memoryUsage(), state.last, surgeBytes, process.pid)
       mkdirSync(dir, { recursive: true })
       appendFileSync(fileNow(nowMs), serializeLine(line), { encoding: 'utf8' })
       state.last = line
@@ -166,9 +168,11 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'mem_sample',
-    description: '内存连续采样侧车的读数口。action=tail 读最近 N 行并给出窗口汇总（min/max/mean/每小时净增/surge 次数）；'
+    description: '内存连续采样侧车的读数口。action=tail 读最近 N 行并给出窗口汇总（min/max/mean/surge 次数/峰值与峰后斜率）；'
       + 'action=now 立刻采一行（用于「做重活前后各采一次」把峰夹住）；action=mark 写一行带 note 的标记（事后按 ts 对齐「那时我在做什么」）；'
       + 'action=status 看采样器自身状态（周期/文件/是否已停表）。'
+      + '⚠ 汇总**只统计最后一个进程那一段**，跨重启的行会报为「已排除」而不是接成一条曲线；'
+      + '窗口短于 30 分钟时不给每小时折算（不然开机峰会被算成斜率）。'
       + '⚠ 只报读数，不下因果判断 —— 峰与「当时在做什么」的对齐靠 ts 与会话日志，不靠猜。',
     parameters: {
       action: { type: 'string', enum: ['tail', 'now', 'mark', 'status'], description: '默认 tail' },
@@ -189,6 +193,7 @@ export function apply(ctx: Context, config: Config): void {
           stopReason: { type: 'string' },
           lastError: { type: 'string' },
           lines: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          marks: { type: 'array', items: { type: 'object', additionalProperties: true } },
           badLines: { type: 'number' },
           summary: { type: 'object', additionalProperties: true },
           last: { type: 'object', additionalProperties: true },
@@ -230,7 +235,8 @@ export function apply(ctx: Context, config: Config): void {
         try {
           mkdirSync(dir, { recursive: true })
           appendFileSync(fileNow(Date.now()), JSON.stringify({ ts: localIso(Date.now()), mark: note }) + '\n', { encoding: 'utf8' })
-          return normalize({ ...base, ok: true, mark: note })
+          // 带上 last：让「写成功了」与「采样器本身还活着」在同一屏里可判
+          return normalize({ ...base, ok: true, mark: note, last: state.last ?? {} })
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           state.lastError = msg
@@ -247,11 +253,14 @@ export function apply(ctx: Context, config: Config): void {
         if (target === '') return normalize({ ...base, ok: true, lines: [], badLines: 0, summary: summarize([]) })
         const parsed = parseLines(readFileSync(target, 'utf8'))
         const tail = parsed.lines.slice(-want)
+        // 标记行与本窗口对齐（同一 want 上限）：它们的用途就是和采样行按 ts 排到一条时间线上
+        const marks = parsed.marks.slice(-want)
         return normalize({
           ...base,
           file: target,
           ok: true,
           lines: tail,
+          marks,
           badLines: parsed.bad,
           summary: summarize(tail),
           last: state.last ?? {},
