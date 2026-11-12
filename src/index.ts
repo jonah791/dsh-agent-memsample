@@ -168,6 +168,7 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.tools.register(defineTool({
     name: 'mem_sample',
+    deferLoading: true,
     description: '内存连续采样侧车的读数口。action=tail 读最近 N 行并给出窗口汇总（min/max/mean/surge 次数/峰值与峰后斜率）；'
       + 'action=now 立刻采一行（用于「做重活前后各采一次」把峰夹住）；action=mark 写一行带 note 的标记（事后按 ts 对齐「那时我在做什么」）；'
       + 'action=status 看采样器自身状态（周期/文件/是否已停表）。'
